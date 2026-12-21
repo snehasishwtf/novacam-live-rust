@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, CameraConfig, GridLayout, StreamQuality};
+use crate::config::{extract_rtsp_host, AppConfig, CameraConfig, GridLayout, StreamQuality};
 use crate::load_icon_rgba;
 use crate::stream::{StreamManager, StreamStatus};
 use chrono::Local;
@@ -52,6 +52,7 @@ struct CameraFormState {
     rtsp_url: String,
     group: String,
     is_mock: bool,
+    use_master_ip: bool,
     show_url: bool,
     error: Option<String>,
 }
@@ -65,6 +66,7 @@ impl Default for CameraFormState {
             rtsp_url: String::new(),
             group: String::new(),
             is_mock: false,
+            use_master_ip: false,
             show_url: false,
             error: None,
         }
@@ -158,6 +160,9 @@ pub struct NovaCamApp {
     selected_zone: String,
     muted: bool,
     metrics: ProcessMetrics,
+    master_ip_input: String,
+    master_ip_status: Option<(String, bool)>,
+    settings_win_dirty: bool,
 }
 
 impl NovaCamApp {
@@ -165,6 +170,11 @@ impl NovaCamApp {
         configure_theme(&cc.egui_ctx);
         let mut config = AppConfig::load();
         config.auto_assign_slots();
+        let master_ip_input = if !config.master_ip.trim().is_empty() {
+            config.master_ip.clone()
+        } else {
+            config.detect_common_host().unwrap_or_default()
+        };
         let streams = StreamManager::new(&config.ffmpeg_path);
 
         let app_icon_tex = load_icon_rgba(48).map(|(rgba, w, h)| {
@@ -190,6 +200,9 @@ impl NovaCamApp {
             selected_zone: "ALL".to_string(),
             muted: true,
             metrics: ProcessMetrics::default(),
+            master_ip_input,
+            master_ip_status: None,
+            settings_win_dirty: false,
         }
     }
 
@@ -298,6 +311,7 @@ impl NovaCamApp {
             rtsp_url: self.config.default_base_url.clone(),
             group: String::new(),
             is_mock: false,
+            use_master_ip: false,
             show_url: true,
             error: None,
         };
@@ -311,6 +325,7 @@ impl NovaCamApp {
             rtsp_url: cam.rtsp_url.clone(),
             group: cam.group.clone(),
             is_mock: cam.is_mock,
+            use_master_ip: cam.use_master_ip,
             show_url: false,
             error: None,
         };
@@ -1569,6 +1584,17 @@ impl NovaCamApp {
                                     .to_string();
                         }
                     });
+
+                    ui.add_space(6.0);
+                    let master_label = if !self.config.master_ip.trim().is_empty() {
+                        format!(
+                            "Link to Master NVR IP ({})",
+                            self.config.master_ip.trim()
+                        )
+                    } else {
+                        "Link to Master NVR IP (bulk-update IP from Settings)".to_string()
+                    };
+                    ui.checkbox(&mut self.camera_form.use_master_ip, master_label);
                 }
 
                 if let Some(ref err) = self.camera_form.error {
@@ -1609,6 +1635,8 @@ impl NovaCamApp {
                                     cam.rtsp_url = url;
                                     cam.group = group;
                                     cam.is_mock = self.camera_form.is_mock;
+                                    cam.use_master_ip =
+                                        !self.camera_form.is_mock && self.camera_form.use_master_ip;
                                 }
                             } else {
                                 let new_cam = CameraConfig {
@@ -1617,6 +1645,8 @@ impl NovaCamApp {
                                     rtsp_url: url,
                                     group,
                                     is_mock: self.camera_form.is_mock,
+                                    use_master_ip: !self.camera_form.is_mock
+                                        && self.camera_form.use_master_ip,
                                 };
                                 self.config.cameras.push(new_cam);
                                 self.config.auto_assign_slots();
@@ -1640,87 +1670,437 @@ impl NovaCamApp {
         if !self.settings_open {
             return;
         }
+        let screen = ctx.screen_rect().size();
+        let max_w = (screen.x - 16.0).max(360.0);
+        let max_h = (screen.y - 16.0).max(300.0);
+
+        let default_w = self
+            .config
+            .settings_window_size
+            .map(|s| s[0])
+            .unwrap_or(540.0)
+            .clamp(360.0, max_w);
+        let default_h = self
+            .config
+            .settings_window_size
+            .map(|s| s[1])
+            .unwrap_or(580.0)
+            .clamp(300.0, max_h);
+
+        let default_pos = match self.config.settings_window_pos {
+            Some([x, y]) => Pos2::new(
+                x.clamp(8.0, (screen.x - 120.0).max(8.0)),
+                y.clamp(8.0, (screen.y - 80.0).max(8.0)),
+            ),
+            None => Pos2::new(
+                ((screen.x - default_w) * 0.5).max(8.0),
+                ((screen.y - default_h) * 0.5).max(8.0),
+            ),
+        };
+
         let mut open = self.settings_open;
-        egui::Window::new("Settings & Config Management")
+        let mut measured_size: Option<Vec2> = None;
+
+        let win_resp = egui::Window::new("Settings & Config Management")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(480.0)
+            .resizable(true)
+            .default_pos(default_pos)
+            .default_size(Vec2::new(default_w, default_h))
+            .min_width(360.0)
+            .min_height(300.0)
+            .max_width(max_w)
+            .max_height(max_h)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("RTSP URLs are encrypted on disk using Windows DPAPI.")
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(8.0);
+                let inner_size = ui.available_size();
+                measured_size = Some(inner_size);
+                let content_w = (inner_size.x - 6.0).max(300.0);
+                let card_inner_w = (content_w - 26.0).max(260.0);
+                // Grow the camera checklist smoothly as the user resizes the window taller,
+                // keeping Default Base URL + Import/Export/Reset visible without scrolling.
+                let cam_list_h = (inner_size.y - 310.0).max(90.0);
 
-                ui.label("Default Base URL (prefilled when adding cameras)");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.config.default_base_url)
-                            .hint_text(
-                                "rtsp://admin:password@192.168.1.100:554/Streaming/Channels/",
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_modal_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(content_w);
+                        ui.label(
+                            RichText::new("RTSP URLs are encrypted on disk using Windows DPAPI.")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+
+                        // Master NVR IP Address section
+                        egui::Frame::none()
+                            .fill(BG_ROW)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::same(12.0))
+                            .show(ui, |ui| {
+                                ui.set_width(card_inner_w);
+                                ui.label(
+                                    RichText::new("Master NVR IP Address")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Check the NVR cameras below, enter the new IP (or IP:port / DDNS host), and click Apply to update only the checked streams.",
+                                        )
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(8.0);
+
+                                let mut trigger_apply = false;
+                                ui.horizontal(|ui| {
+                                    let input_w = (card_inner_w - 94.0).max(120.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.master_ip_input)
+                                            .hint_text("e.g., 192.168.1.100 or nvr.ddns.net")
+                                            .desired_width(input_w),
+                                    );
+                                    if resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        trigger_apply = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Apply IP")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(ACCENT_BLUE)
+                                            .rounding(Rounding::same(6.0))
+                                            .min_size(Vec2::new(84.0, 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_apply = true;
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+
+                                let non_mock_count =
+                                    self.config.cameras.iter().filter(|c| !c.is_mock).count();
+                                let selected_count = self
+                                    .config
+                                    .cameras
+                                    .iter()
+                                    .filter(|c| !c.is_mock && c.use_master_ip)
+                                    .count();
+
+                                let mut changed_selection = false;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(card_inner_w, 22.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Linked Cameras ({selected_count}/{non_mock_count})"
+                                            ))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Clear").clicked() {
+                                                    for c in &mut self.config.cameras {
+                                                        if !c.is_mock && c.use_master_ip {
+                                                            c.use_master_ip = false;
+                                                            changed_selection = true;
+                                                        }
+                                                    }
+                                                }
+                                                if ui.small_button("Select All").clicked() {
+                                                    for c in &mut self.config.cameras {
+                                                        if !c.is_mock && !c.use_master_ip {
+                                                            c.use_master_ip = true;
+                                                            changed_selection = true;
+                                                        }
+                                                    }
+                                                }
+                                                if ui
+                                                    .small_button("Detect IP")
+                                                    .on_hover_text(
+                                                        "Fill the most common host from your cameras",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(detected) =
+                                                        self.config.detect_common_host()
+                                                    {
+                                                        self.master_ip_input = detected.clone();
+                                                        self.master_ip_status = Some((
+                                                            format!(
+                                                                "Detected common host: {detected}"
+                                                            ),
+                                                            false,
+                                                        ));
+                                                    } else {
+                                                        self.master_ip_status = Some((
+                                                            "No RTSP camera hosts found to detect."
+                                                                .into(),
+                                                            true,
+                                                        ));
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+
+                                ui.add_space(4.0);
+                                if non_mock_count == 0 {
+                                    ui.label(
+                                        RichText::new("No RTSP cameras configured yet.")
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("master_ip_cam_list")
+                                        .max_height(cam_list_h)
+                                        .show(ui, |ui| {
+                                            let row_w = (card_inner_w - 14.0).max(120.0);
+                                            for cam in &mut self.config.cameras {
+                                                if cam.is_mock {
+                                                    continue;
+                                                }
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(row_w, 22.0),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut cam.use_master_ip,
+                                                                &cam.name,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            changed_selection = true;
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                let host = extract_rtsp_host(
+                                                                    &cam.rtsp_url,
+                                                                )
+                                                                .unwrap_or_else(|| {
+                                                                    "—".to_string()
+                                                                });
+                                                                ui.label(
+                                                                    RichText::new(host)
+                                                                        .size(11.0)
+                                                                        .monospace()
+                                                                        .color(TEXT_MUTED),
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        });
+                                }
+
+                                if changed_selection {
+                                    self.save_config();
+                                }
+
+                                if trigger_apply {
+                                    let has_selected = self
+                                        .config
+                                        .cameras
+                                        .iter()
+                                        .any(|c| !c.is_mock && c.use_master_ip);
+                                    if !has_selected {
+                                        self.master_ip_status = Some((
+                                            "Check at least one camera to update its IP.".into(),
+                                            true,
+                                        ));
+                                    } else {
+                                        let target_ip = self.master_ip_input.clone();
+                                        match self.config.apply_master_ip(&target_ip) {
+                                            Ok(count) => {
+                                                self.master_ip_input =
+                                                    self.config.master_ip.clone();
+                                                let msg = format!(
+                                                    "Updated {count} camera(s) to {}",
+                                                    self.config.master_ip
+                                                );
+                                                self.save_config();
+                                                self.master_ip_status = Some((msg.clone(), false));
+                                                self.show_toast(msg);
+                                            }
+                                            Err(err) => {
+                                                self.master_ip_status = Some((err, true));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if let Some((ref msg, is_err)) = self.master_ip_status {
+                                    ui.add_space(6.0);
+                                    ui.colored_label(
+                                        if is_err { STATUS_RED } else { EMERALD },
+                                        msg,
+                                    );
+                                }
+                            });
+
+                        ui.add_space(10.0);
+
+                        ui.label("Default Base URL (prefilled when adding cameras)");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.config.default_base_url)
+                                    .hint_text(
+                                        "rtsp://admin:password@192.168.1.100:554/Streaming/Channels/",
+                                    )
+                                    .desired_width((content_w - 4.0).max(180.0)),
                             )
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    self.save_config();
-                }
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("Decoder: {}", self.streams.ffmpeg_display_path()))
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    if ui.button("📂 Import cameras.json").clicked() {
-                        let mut dlg = rfd::FileDialog::new().add_filter("JSON", &["json"]);
-                        let old_dir = PathBuf::from(r"C:\Users\Administrator\Desktop\cameraview");
-                        if old_dir.exists() {
-                            dlg = dlg.set_directory(old_dir);
-                        }
-                        if let Some(path) = dlg.pick_file() {
-                            match self.config.import_from_file(&path) {
-                                Ok(n) => self.show_toast(format!("Imported {n} camera(s)")),
-                                Err(e) => self.show_toast(format!("Import failed: {e}")),
-                            }
-                        }
-                    }
-
-                    if ui.button("💾 Export (with URLs)").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("cameras.json")
-                            .add_filter("JSON", &["json"])
-                            .save_file()
+                            .changed()
                         {
-                            match self.config.export_to_file(&path, true) {
-                                Ok(()) => self.show_toast("Exported cameras.json"),
-                                Err(e) => self.show_toast(format!("Export failed: {e}")),
-                            }
+                            self.save_config();
                         }
-                    }
 
-                    if ui
-                        .button(RichText::new("🗑 Reset All").color(STATUS_RED))
-                        .clicked()
-                    {
-                        self.streams.stop_all();
-                        self.textures.clear();
-                        self.fullscreen_cam_id = None;
-                        self.config = AppConfig::default();
-                        self.save_config();
-                        self.show_toast("Configuration reset");
-                    }
-                });
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Decoder: {}",
+                                    self.streams.ffmpeg_display_path()
+                                ))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("📂 Import cameras.json").clicked() {
+                                let mut dlg =
+                                    rfd::FileDialog::new().add_filter("JSON", &["json"]);
+                                let old_dir =
+                                    PathBuf::from(r"C:\Users\Administrator\Desktop\cameraview");
+                                if old_dir.exists() {
+                                    dlg = dlg.set_directory(old_dir);
+                                }
+                                if let Some(path) = dlg.pick_file() {
+                                    match self.config.import_from_file(&path) {
+                                        Ok(n) => {
+                                            self.show_toast(format!("Imported {n} camera(s)"))
+                                        }
+                                        Err(e) => {
+                                            self.show_toast(format!("Import failed: {e}"))
+                                        }
+                                    }
+                                }
+                            }
+
+                            if ui.button("💾 Export (with URLs)").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("cameras.json")
+                                    .add_filter("JSON", &["json"])
+                                    .save_file()
+                                {
+                                    match self.config.export_to_file(&path, true) {
+                                        Ok(()) => self.show_toast("Exported cameras.json"),
+                                        Err(e) => {
+                                            self.show_toast(format!("Export failed: {e}"))
+                                        }
+                                    }
+                                }
+                            }
+
+                            if ui
+                                .button(RichText::new("🗑 Reset All").color(STATUS_RED))
+                                .clicked()
+                            {
+                                self.streams.stop_all();
+                                self.textures.clear();
+                                self.fullscreen_cam_id = None;
+                                self.config = AppConfig::default();
+                                self.master_ip_input.clear();
+                                self.master_ip_status = None;
+                                self.save_config();
+                                self.show_toast("Configuration reset");
+                            }
+                        });
+                    });
             });
+
+        // Persist resized window size and dragged position after mouse release
+        if ctx.input(|i| i.pointer.is_decidedly_dragging()) {
+            if let Some(ref wr) = win_resp {
+                if wr.response.rect.contains(
+                    ctx.input(|i| i.pointer.latest_pos().unwrap_or(Pos2::new(-1.0, -1.0))),
+                ) || ctx.input(|i| {
+                    let p = i.pointer.press_origin().unwrap_or(Pos2::new(-1.0, -1.0));
+                    wr.response.rect.expand(12.0).contains(p)
+                }) {
+                    self.settings_win_dirty = true;
+                }
+            }
+        }
+
+        if self.settings_win_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings_win_dirty = false;
+            let mut should_save = false;
+
+            if let Some(sz) = measured_size {
+                if sz.x >= 300.0 && sz.y >= 200.0 {
+                    let new_sz = [sz.x, sz.y];
+                    let changed = self
+                        .config
+                        .settings_window_size
+                        .map(|old| (old[0] - new_sz[0]).abs() > 2.0 || (old[1] - new_sz[1]).abs() > 2.0)
+                        .unwrap_or(true);
+                    if changed {
+                        self.config.settings_window_size = Some(new_sz);
+                        should_save = true;
+                    }
+                }
+            }
+
+            if let Some(ref wr) = win_resp {
+                let pos = wr.response.rect.min;
+                let new_pos = [pos.x, pos.y];
+                let changed = self
+                    .config
+                    .settings_window_pos
+                    .map(|old| (old[0] - new_pos[0]).abs() > 2.0 || (old[1] - new_pos[1]).abs() > 2.0)
+                    .unwrap_or(true);
+                if changed {
+                    self.config.settings_window_pos = Some(new_pos);
+                    should_save = true;
+                }
+            }
+
+            if should_save {
+                self.save_config();
+            }
+        }
 
         self.settings_open = open;
     }

@@ -87,6 +87,8 @@ pub struct CameraConfig {
     pub is_mock: bool,
     #[serde(default)]
     pub group: String,
+    #[serde(default)]
+    pub use_master_ip: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +107,12 @@ pub struct AppConfig {
     #[serde(default)]
     pub default_base_url: String,
     #[serde(default)]
+    pub master_ip: String,
+    #[serde(default)]
+    pub settings_window_size: Option<[f32; 2]>,
+    #[serde(default)]
+    pub settings_window_pos: Option<[f32; 2]>,
+    #[serde(default)]
     pub ffmpeg_path: String,
 }
 
@@ -117,6 +125,9 @@ impl Default for AppConfig {
             sidebar_collapsed: false,
             slot_assignments: vec![None; 9],
             default_base_url: String::new(),
+            master_ip: String::new(),
+            settings_window_size: None,
+            settings_window_pos: None,
             ffmpeg_path: String::new(),
         }
     }
@@ -232,6 +243,139 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(&cams).map_err(|e| e.to_string())?;
         fs::write(path, json).map_err(|e| e.to_string())
     }
+
+    /// Update `master_ip` and rewrite the host (and optional port if supplied)
+    /// for every non-mock camera with `use_master_ip == true`.
+    /// Returns the number of cameras whose RTSP URL was updated.
+    pub fn apply_master_ip(&mut self, raw_ip: &str) -> Result<usize, String> {
+        let (clean_host, clean_port) = parse_host_and_optional_port(raw_ip)?;
+
+        // Also validate the normalized string we store as master_ip
+        self.master_ip = match clean_port {
+            Some(port) => format!("{clean_host}:{port}"),
+            None => clean_host.clone(),
+        };
+
+        let mut updated = 0usize;
+        for cam in &mut self.cameras {
+            if cam.is_mock || !cam.use_master_ip || cam.rtsp_url.trim().is_empty() {
+                continue;
+            }
+            if let Ok(new_url) = replace_rtsp_host_parts(&cam.rtsp_url, &clean_host, clean_port) {
+                if new_url != cam.rtsp_url {
+                    cam.rtsp_url = new_url;
+                }
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Returns the most common host (IP/domain) among non-mock cameras, if any.
+    pub fn detect_common_host(&self) -> Option<String> {
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for cam in &self.cameras {
+            if cam.is_mock {
+                continue;
+            }
+            if let Some(host) = extract_rtsp_host(&cam.rtsp_url) {
+                *counts.entry(host).or_insert(0) += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(h, _)| h)
+    }
+}
+
+/// Extract host string (without port/credentials) from an RTSP URL.
+pub fn extract_rtsp_host(rtsp_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(rtsp_url.trim()).ok()?;
+    parsed.host_str().map(|h| h.to_string())
+}
+
+fn parse_host_and_optional_port(raw: &str) -> Result<(String, Option<u16>), String> {
+    let mut s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("rtsp://")
+        .or_else(|| s.strip_prefix("rtsps://"))
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("https://"))
+    {
+        s = rest;
+    }
+    if let Some((before_slash, _)) = s.split_once('/') {
+        s = before_slash;
+    }
+    if let Some((_, after_at)) = s.rsplit_once('@') {
+        s = after_at;
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("Master IP / host cannot be empty.".into());
+    }
+
+    let (host, port) = if s.starts_with('[') {
+        let end = s
+            .find(']')
+            .ok_or_else(|| "Invalid IPv6 address format.".to_string())?;
+        let host = s[..=end].to_string();
+        let rest = &s[end + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(p_str) = rest.strip_prefix(':') {
+            Some(
+                p_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid port: '{p_str}'"))?,
+            )
+        } else {
+            return Err(format!("Invalid host format: '{s}'"));
+        };
+        (host, port)
+    } else if s.matches(':').count() == 1 {
+        let (h, p_str) = s.split_once(':').unwrap();
+        let h = h.trim();
+        if h.is_empty() {
+            return Err("Master IP / host cannot be empty.".into());
+        }
+        let port = p_str
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port: '{p_str}'"))?;
+        (h.to_string(), Some(port))
+    } else if s.matches(':').count() > 1 {
+        // Bare IPv6 literal
+        (format!("[{s}]"), None)
+    } else {
+        (s.to_string(), None)
+    };
+
+    // Validate host with `url` crate so bad characters are caught upfront.
+    let mut probe = url::Url::parse("rtsp://127.0.0.1:554/").map_err(|e| e.to_string())?;
+    probe
+        .set_host(Some(&host))
+        .map_err(|_| format!("Invalid IP address or hostname: '{host}'"))?;
+
+    Ok((host, port))
+}
+
+fn replace_rtsp_host_parts(
+    rtsp_url: &str,
+    new_host: &str,
+    new_port: Option<u16>,
+) -> Result<String, String> {
+    let mut parsed = url::Url::parse(rtsp_url.trim()).map_err(|e| e.to_string())?;
+    parsed
+        .set_host(Some(new_host))
+        .map_err(|_| format!("Invalid host: '{new_host}'"))?;
+    if let Some(port) = new_port {
+        parsed
+            .set_port(Some(port))
+            .map_err(|_| format!("Invalid port: '{port}'"))?;
+    }
+    Ok(parsed.to_string())
 }
 
 /// Encrypt an RTSP URL using Windows DPAPI (`CryptProtectData`) so credentials
@@ -336,5 +480,133 @@ pub fn decrypt_rtsp_url(value: &str) -> String {
         String::new()
     } else {
         value.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_master_ip_updates_only_checked_non_mock_cameras() {
+        let mut cfg = AppConfig {
+            cameras: vec![
+                CameraConfig {
+                    id: "1".into(),
+                    name: "NVR Ch1".into(),
+                    rtsp_url: "rtsp://admin:pass%401@192.168.1.10:554/Streaming/Channels/101"
+                        .into(),
+                    is_mock: false,
+                    group: String::new(),
+                    use_master_ip: true,
+                },
+                CameraConfig {
+                    id: "2".into(),
+                    name: "NVR Ch2".into(),
+                    rtsp_url: "rtsp://admin:pass%401@192.168.1.10:554/cam/realmonitor?channel=2&subtype=0".into(),
+                    is_mock: false,
+                    group: String::new(),
+                    use_master_ip: true,
+                },
+                CameraConfig {
+                    id: "3".into(),
+                    name: "Tapo Standalone".into(),
+                    rtsp_url: "rtsp://user:pw@192.168.1.77:554/stream1".into(),
+                    is_mock: false,
+                    group: String::new(),
+                    use_master_ip: false,
+                },
+                CameraConfig {
+                    id: "4".into(),
+                    name: "Mock".into(),
+                    rtsp_url: String::new(),
+                    is_mock: true,
+                    group: String::new(),
+                    use_master_ip: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let updated = cfg.apply_master_ip("192.168.1.250").unwrap();
+        assert_eq!(updated, 2);
+        assert_eq!(cfg.master_ip, "192.168.1.250");
+        assert_eq!(
+            cfg.cameras[0].rtsp_url,
+            "rtsp://admin:pass%401@192.168.1.250:554/Streaming/Channels/101"
+        );
+        assert_eq!(
+            cfg.cameras[1].rtsp_url,
+            "rtsp://admin:pass%401@192.168.1.250:554/cam/realmonitor?channel=2&subtype=0"
+        );
+        // Unchecked camera remains untouched
+        assert_eq!(
+            cfg.cameras[2].rtsp_url,
+            "rtsp://user:pw@192.168.1.77:554/stream1"
+        );
+    }
+
+    #[test]
+    fn apply_master_ip_handles_prefix_and_optional_port() {
+        let mut cfg = AppConfig {
+            cameras: vec![CameraConfig {
+                id: "1".into(),
+                name: "NVR Ch1".into(),
+                rtsp_url: "rtsp://admin:pw@192.168.1.10:554/Streaming/Channels/101".into(),
+                is_mock: false,
+                group: String::new(),
+                use_master_ip: true,
+            }],
+            ..Default::default()
+        };
+
+        let updated = cfg.apply_master_ip("rtsp://nvr.ddns.net:8554/ignored").unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(cfg.master_ip, "nvr.ddns.net:8554");
+        assert_eq!(
+            cfg.cameras[0].rtsp_url,
+            "rtsp://admin:pw@nvr.ddns.net:8554/Streaming/Channels/101"
+        );
+    }
+
+    #[test]
+    fn apply_master_ip_rejects_empty_or_bad_input() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.apply_master_ip("   ").is_err());
+        assert!(cfg.apply_master_ip("192.168.1.10:notaport").is_err());
+    }
+
+    #[test]
+    fn detect_common_host_picks_majority_nvr_host() {
+        let cfg = AppConfig {
+            cameras: vec![
+                CameraConfig {
+                    id: "1".into(),
+                    name: "1".into(),
+                    rtsp_url: "rtsp://a:b@192.168.0.50:554/1".into(),
+                    is_mock: false,
+                    group: String::new(),
+                    use_master_ip: false,
+                },
+                CameraConfig {
+                    id: "2".into(),
+                    name: "2".into(),
+                    rtsp_url: "rtsp://a:b@192.168.0.50:554/2".into(),
+                    is_mock: false,
+                    group: String::new(),
+                    use_master_ip: false,
+                },
+                CameraConfig {
+                    id: "3".into(),
+                    name: "Tapo".into(),
+                    rtsp_url: "rtsp://a:b@192.168.0.99:554/stream1".into(),
+                    is_mock: false,
+                    group: String::new(),
+                    use_master_ip: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(cfg.detect_common_host().as_deref(), Some("192.168.0.50"));
     }
 }
